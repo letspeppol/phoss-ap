@@ -138,6 +138,64 @@ public interface IInboundTransactionManager
   boolean containsTransactionWithID (@NonNull String sID);
 
   /**
+   * Look up a transaction by its immutable AP ID, searching the active table before the archive.
+   * The default implementation searches only active transactions; managers with archive support
+   * should override this method.
+   *
+   * @param sID
+   *        The transaction ID. May not be <code>null</code>.
+   * @return The transaction, or <code>null</code> if not found.
+   * @since 0.15.0
+   */
+  @Nullable
+  default IInboundTransaction getByIDIncludingArchive (@NonNull final String sID)
+  {
+    return getByID (sID);
+  }
+
+  /**
+   * Atomically change {@link EInboundStatus#FORWARDING} to {@link EInboundStatus#FORWARDED} and
+   * set completion metadata, without recording a forwarding attempt. Only call in AP-wide pull
+   * mode. Only the successful caller may invoke completion effects. Already-forwarded metadata
+   * permits a safe API no-op, but does not identify the original forwarding mode.
+   *
+   * @param sID
+   *        The transaction ID. May not be <code>null</code>.
+   * @return {@link ESuccess#SUCCESS} if this call completed the pending delivery;
+   *         {@link ESuccess#FAILURE} if unknown, ineligible or already completed.
+   * @since 0.15.0
+   */
+  @NonNull
+  default ESuccess acknowledgePullDelivery (@NonNull final String sID)
+  {
+    throw new UnsupportedOperationException ("Pull delivery is not supported");
+  }
+
+  /**
+   * Get pending pull deliveries in ascending immutable ID order, independently of country and
+   * reporting status. Start each polling traversal without a cursor to revisit unacknowledged
+   * deliveries and new arrivals that sort before the previous cursor.
+   *
+   * @param sAfterID
+   *        The exclusive transaction ID cursor, or <code>null</code> for the first page. The
+   *        referenced transaction need not still exist.
+   * @param sReceiverID
+   *        The exact URI-encoded recipient ID, or <code>null</code> for all recipients.
+   * @param nLimit
+   *        The maximum number of rows to return, from 1 to 501. The REST API requests one extra
+   *        row to determine whether another page exists.
+   * @return A list of pending deliveries. Never <code>null</code> but may be empty.
+   * @since 0.15.0
+   */
+  @NonNull
+  default ICommonsList <IInboundTransaction> getPendingPullDeliveries (@Nullable final String sAfterID,
+                                                                     @Nullable final String sReceiverID,
+                                                                     final int nLimit)
+  {
+    throw new UnsupportedOperationException ("Pull delivery is not supported");
+  }
+
+  /**
    * Check if a transaction with the provided AS4 Message ID exists.
    *
    * @param sAS4MessageID
@@ -536,6 +594,31 @@ public interface IInboundTransactionManager
   @NonNull
   ICommonsList <IInboundTransaction> getAllForMlsApiTimeout (@Nonnegative int nBatchSize,
                                                              @NonNull OffsetDateTime aMaxAS4Timestamp);
+
+  /**
+   * Get transactions eligible for the MLS timeout fallback, optionally including pending pull
+   * deliveries. Pending pull deliveries may receive only an AP-custody AB fallback, not confirmed
+   * C4-delivery AP. Push callers must exclude in-flight forwarding attempts.
+   *
+   * @param nBatchSize
+   *        The maximum number of transactions to return. Must be greater than 0.
+   * @param aMaxAS4Timestamp
+   *        The exclusive reception timestamp cutoff. May not be <code>null</code>.
+   * @param bIncludeForwarding
+   *        <code>true</code> to include {@link EInboundStatus#FORWARDING} in AP-wide pull mode;
+   *        <code>false</code> for the existing push behavior.
+   * @return A list of eligible transactions. Never <code>null</code> but may be empty.
+   * @since 0.15.0
+   */
+  @NonNull
+  default ICommonsList <IInboundTransaction> getAllForMlsApiTimeout (@Nonnegative final int nBatchSize,
+                                                                  @NonNull final OffsetDateTime aMaxAS4Timestamp,
+                                                                  final boolean bIncludeForwarding)
+  {
+    if (bIncludeForwarding)
+      throw new UnsupportedOperationException ("Pull MLS fallback is not supported");
+    return getAllForMlsApiTimeout (nBatchSize, aMaxAS4Timestamp);
+  }
 
   /**
    * Get completed inbound transactions eligible for archival.

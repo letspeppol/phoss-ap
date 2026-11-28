@@ -54,7 +54,12 @@ public enum EForwardingMode implements IHasID <String>
   /**
    * SBD is forwarded by a deployment-provided document forwarder provider SPI. Since v0.10.0.
    */
-  SPI ("spi");
+  SPI ("spi"),
+  /**
+   * SBD is retained for authenticated REST collection until C4 explicitly acknowledges delivery.
+   * Only supported as the primary forwarding mode. Since v0.15.0.
+   */
+  PULL ("pull");
 
   private final String m_sID;
 

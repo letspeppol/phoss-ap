@@ -34,6 +34,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.helger.base.state.ESuccess;
 import com.helger.phoss.ap.api.IInboundTransactionManager;
 import com.helger.phoss.ap.api.IOutboundTransactionManager;
+import com.helger.phoss.ap.api.codelist.EForwardingMode;
 import com.helger.phoss.ap.api.codelist.EInboundStatus;
 import com.helger.phoss.ap.api.dto.CircuitBreakerResponse;
 import com.helger.phoss.ap.api.dto.InboundTransactionResponse;
@@ -41,6 +42,7 @@ import com.helger.phoss.ap.api.dto.OutboundTransactionResponse;
 import com.helger.phoss.ap.api.model.IInboundTransaction;
 import com.helger.phoss.ap.api.model.IOutboundTransaction;
 import com.helger.phoss.ap.basic.APBasicMetaManager;
+import com.helger.phoss.ap.core.APCoreMetaManager;
 import com.helger.phoss.ap.core.CircuitBreakerManager;
 import com.helger.phoss.ap.core.inbound.InboundOrchestrator;
 import com.helger.phoss.ap.db.APJdbcMetaManager;
@@ -177,6 +179,11 @@ public class OperationsController
       LOGGER.warn ("The inbound transaction '" + sbdhInstanceID + "' is archived - not replaying it");
       return ResponseEntity.status (HttpStatus.CONFLICT).body (InboundTransactionResponse.fromDomain (aArchivedTx));
     }
+
+    // Pull downloads are already repeatable. Never reopen an ACKed handoff or reinterpret old
+    // push history after a mode switch. Deferred verification has its separate checked endpoint.
+    if (APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL)
+      return ResponseEntity.status (HttpStatus.CONFLICT).body (InboundTransactionResponse.fromDomain (aTx));
 
     // A replay does not verify. Forwarding a document whose verification is not finished yet would
     // deliver an unverified document to C4 and answer C2 with a positive MLS for it. "received" and

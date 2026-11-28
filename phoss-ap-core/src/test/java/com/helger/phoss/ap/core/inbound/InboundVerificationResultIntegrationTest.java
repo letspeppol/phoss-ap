@@ -16,6 +16,7 @@
  */
 package com.helger.phoss.ap.core.inbound;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -23,6 +24,13 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.cert.X509Certificate;
 import java.time.OffsetDateTime;
 import java.util.Map;
 import java.util.UUID;
@@ -48,6 +56,8 @@ import com.helger.config.source.appl.ConfigurationSourceFunction;
 import com.helger.peppol.mls.EPeppolMLSResponseCode;
 import com.helger.peppol.reporting.api.PeppolReportingItem;
 import com.helger.peppol.sbdh.EPeppolMLSType;
+import com.helger.peppol.sbdh.PeppolSBDHData;
+import com.helger.peppol.sbdh.PeppolSBDHDataReader;
 import com.helger.peppolid.peppol.doctype.EPredefinedDocumentTypeIdentifier;
 import com.helger.peppolid.peppol.process.EPredefinedProcessIdentifier;
 import com.helger.phoss.ap.api.IInboundTransactionManager;
@@ -63,9 +73,9 @@ import com.helger.phoss.ap.api.codelist.EVerificationRejectionForwarding;
 import com.helger.phoss.ap.api.codelist.EVerificationResult;
 import com.helger.phoss.ap.api.config.APConfigProvider;
 import com.helger.phoss.ap.api.config.APConfigurationProperties;
-import com.helger.phoss.ap.api.model.IInboundTransaction;
 import com.helger.phoss.ap.api.mgr.IDocumentForwarder;
 import com.helger.phoss.ap.api.model.ForwardingResult;
+import com.helger.phoss.ap.api.model.IInboundTransaction;
 import com.helger.phoss.ap.api.model.IOutboundTransaction;
 import com.helger.phoss.ap.api.model.MlsOutcomeIssue;
 import com.helger.phoss.ap.api.model.VerificationIssue;
@@ -73,6 +83,9 @@ import com.helger.phoss.ap.api.model.VerificationOutcome;
 import com.helger.phoss.ap.api.model.VerifierResult;
 import com.helger.phoss.ap.basic.APBasicMetaManager;
 import com.helger.phoss.ap.core.APCoreMetaManager;
+import com.helger.phoss.ap.core.StartupRecovery;
+import com.helger.phoss.ap.core.forwarding.PullDocumentForwarder;
+import com.helger.phoss.ap.core.job.RetryScheduler;
 import com.helger.phoss.ap.core.mls.MlsHandler;
 import com.helger.phoss.ap.core.reporting.APPeppolReportingHelper;
 import com.helger.phoss.ap.db.APJdbcMetaManager;
@@ -208,6 +221,224 @@ public final class InboundVerificationResultIntegrationTest
   private static IInboundTransaction _createUncorrelatedMls ()
   {
     return _createInboundTx (MLS_DOCTYPE_ID, MLS_PROCESS_ID, null);
+  }
+
+  /**
+   * Temporarily select pull mode in the shared integration fixture.
+   *
+   * @return A handle that restores the previous mode and forwarder. Never <code>null</code>.
+   * @throws Exception
+   *         If the shared manager fields cannot be accessed.
+   */
+  @NonNull
+  private static AutoCloseable _usePullMode () throws Exception
+  {
+    final Field aModeField = APCoreMetaManager.class.getDeclaredField ("s_eForwardingMode");
+    final Field aForwarderField = APCoreMetaManager.class.getDeclaredField ("s_aForwarder");
+    aModeField.setAccessible (true);
+    aForwarderField.setAccessible (true);
+    final Object aOldMode = aModeField.get (null);
+    final Object aOldForwarder = aForwarderField.get (null);
+    aModeField.set (null, EForwardingMode.PULL);
+    aForwarderField.set (null, new PullDocumentForwarder ());
+    return () -> {
+      aModeField.set (null, aOldMode);
+      aForwarderField.set (null, aOldForwarder);
+    };
+  }
+
+  @Test
+  public void testRealIncomingPullRetainsOriginalPayloadAndSurvivesRecovery () throws Exception
+  {
+    _overrideConfig (Map.of (APConfigurationProperties.VERIFICATION_INBOUND_ENABLED,
+                            "false",
+                            APConfigurationProperties.PEPPOL_OWNER_SEATID,
+                            "POP000002",
+                            "startup.recovery.enabled",
+                            "true"));
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      final String sSbdhID = UUID.randomUUID ().toString ();
+      final String sSbd = """
+        <StandardBusinessDocument xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader">
+          <StandardBusinessDocumentHeader>
+            <HeaderVersion>1.0</HeaderVersion>
+            <Sender><Identifier Authority="iso6523-actorid-upis">0208:1234567890</Identifier></Sender>
+            <Receiver><Identifier Authority="iso6523-actorid-upis">0208:0987654321</Identifier></Receiver>
+            <DocumentIdentification><Standard>urn:test</Standard><TypeVersion>1.0</TypeVersion>
+              <InstanceIdentifier>%s</InstanceIdentifier><Type>Test</Type>
+              <CreationDateAndTime>2026-01-01T00:00:00Z</CreationDateAndTime></DocumentIdentification>
+            <BusinessScope>
+              <Scope><Type>DOCUMENTID</Type><InstanceIdentifier>urn:test::Test##urn:test:spec::1.0</InstanceIdentifier>
+                <Identifier>busdox-docid-qns</Identifier></Scope>
+              <Scope><Type>PROCESSID</Type><InstanceIdentifier>urn:test:process</InstanceIdentifier>
+                <Identifier>cenbii-procid-ubl</Identifier></Scope>
+              <Scope><Type>COUNTRY_C1</Type><InstanceIdentifier>BE</InstanceIdentifier></Scope>
+            </BusinessScope>
+          </StandardBusinessDocumentHeader>
+          <Test xmlns="urn:test">original generic payload</Test>
+        </StandardBusinessDocument>
+        """.formatted (sSbdhID);
+      final byte [] aBytes = sSbd.getBytes (StandardCharsets.UTF_8);
+      final PeppolSBDHData aSbdData = new PeppolSBDHDataReader (APBasicMetaManager.getIdentifierFactory ())
+                                                                                                     .extractData (new ByteArrayInputStream (aBytes));
+      final KeyStore aKS = KeyStore.getInstance ("PKCS12");
+      try (final InputStream aIS = getClass ().getClassLoader ().getResourceAsStream ("startup-check/pop000001.p12"))
+      {
+        aKS.load (aIS, "password".toCharArray ());
+      }
+      final X509Certificate aCert = (X509Certificate) aKS.getCertificate ("ap");
+      assertNotNull (aCert);
+      final String sAS4ID = "pull-" + UUID.randomUUID ();
+      assertTrue (InboundOrchestrator.processIncomingDocument (LOG_PREFIX,
+                                                              "pull-" + UUID.randomUUID (),
+                                                              sAS4ID,
+                                                              aCert,
+                                                              _now (),
+                                                              aSbdData,
+                                                              aBytes)
+                                    .isEmpty ());
+      final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+      final IInboundTransaction aTx = aMgr.getByAS4MessageID (sAS4ID);
+      assertNotNull (aTx);
+      assertSame (EInboundStatus.FORWARDING, aTx.getStatus ());
+      assertNull (aTx.getCompletedDT ());
+      assertNull (aTx.getMlsResponseCode ());
+      assertArrayEquals (aBytes, APBasicMetaManager.getDocPayloadMgr ().readDocument (aTx.getDocumentPath ()));
+      assertArrayEquals (aBytes, APBasicMetaManager.getDocPayloadMgr ().readDocument (aTx.getDocumentPath ()));
+
+      final IInboundTransaction aUnfinished = _createInboundTx ();
+      StartupRecovery.run ();
+      assertSame (EInboundStatus.RECEIVE_RECOVERING, _reRead (aUnfinished).getStatus ());
+      final Method aMark = RetryScheduler.class.getDeclaredMethod ("_markInFlightAsRecovering");
+      final Method aRetry = RetryScheduler.class.getDeclaredMethod ("_retryInbound", int.class);
+      aMark.setAccessible (true);
+      aRetry.setAccessible (true);
+      for (int i = 0; i < 3; ++i)
+      {
+        aMark.invoke (null);
+        aRetry.invoke (null, Integer.valueOf (100));
+      }
+      final IInboundTransaction aAfterRestart = aMgr.getByID (aTx.getID ());
+      assertSame (EInboundStatus.FORWARDING, aAfterRestart.getStatus ());
+      assertEquals (0, aAfterRestart.getAttemptCount ());
+      assertEquals (aTx.getDocumentPath (), aAfterRestart.getDocumentPath ());
+      assertNull (aAfterRestart.getNextRetryDT ());
+    }
+  }
+
+  @Test
+  public void testPullQueueDoesNotSendDeliveryMlsAndAckCompletesOnce () throws Exception
+  {
+    // No network is involved: MLS is deliberately disabled in this test configuration.
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+      final IInboundTransaction aTx = _createInboundTx ();
+      aMgr.updateC4CountryCode (aTx.getID (), "BE");
+      aMgr.updateReportingStatus (aTx.getID (), EReportingStatus.EXCLUDED);
+      assertFalse (_forwardAndWaitForMls (aTx, ESuccess.SUCCESS));
+      assertSame (EInboundStatus.FORWARDING, _reRead (aTx).getStatus ());
+      assertNull (_reRead (aTx).getMlsResponseCode ());
+      assertTrue (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      final IInboundTransaction aDone = _reRead (aTx);
+      assertSame (EInboundStatus.FORWARDED, aDone.getStatus ());
+      assertNotNull (aDone.getCompletedDT ());
+      assertEquals ("BE", aDone.getC4CountryCode ());
+      assertSame (EReportingStatus.EXCLUDED, aDone.getReportingStatus ());
+      assertFalse (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      assertEquals (aDone.getCompletedDT (), _reRead (aTx).getCompletedDT ());
+      assertEquals (0, aDone.getAttemptCount ());
+      assertTrue (APJdbcMetaManager.getInboundForwardingAttemptMgr ().getByTransactionID (aTx.getID ()).isEmpty ());
+      assertTrue (APJdbcMetaManager.getArchivalMgr ().archiveInboundTransaction (aTx.getID (), false).isSuccess ());
+      assertFalse (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      assertSame (EInboundStatus.FORWARDED, aMgr.getByIDIncludingArchive (aTx.getID ()).getStatus ());
+    }
+  }
+
+  @Test
+  public void testPullResumesDeferredProcessingToDeliveryStage () throws Exception
+  {
+    _overrideConfig (APConfigurationProperties.VERIFICATION_INBOUND_ENABLED, "false");
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+      final IInboundTransaction aTx = _createInboundTx ();
+      aMgr.updateStatusAndNextRetry (aTx.getID (),
+                                    EInboundStatus.VERIFICATION_DEFERRED,
+                                    _now ().minusSeconds (1),
+                                    "deferred");
+      assertFalse (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      assertTrue (InboundOrchestrator.resumeDeferredInboundDocument (LOG_PREFIX, _reRead (aTx)).isSuccess ());
+      assertSame (EInboundStatus.FORWARDING, _reRead (aTx).getStatus ());
+      assertNull (_reRead (aTx).getNextRetryDT ());
+      assertNull (_reRead (aTx).getCompletedDT ());
+    }
+  }
+
+  @Test
+  public void testPullAutoMlsOccursOnlyAfterAckAndIsNotRepeated () throws Exception
+  {
+    _overrideConfig (Map.of (APConfigurationProperties.MLS_SENDING_ENABLED,
+                            "true",
+                            APConfigurationProperties.MLS_SENDING_TRIGGER,
+                            "auto",
+                            APConfigurationProperties.PEPPOL_OWNER_SEATID,
+                            "POP000003"));
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      _waitForOutboundCountToSettle ();
+      final IInboundTransaction aTx = _createInboundTx ();
+      APJdbcMetaManager.getInboundTransactionMgr ().updateReportingStatus (aTx.getID (), EReportingStatus.EXCLUDED);
+      final long nBefore = _getOutboundCount ();
+      assertFalse (_forwardAndWaitForMls (aTx, ESuccess.SUCCESS));
+      assertNull (_reRead (aTx).getMlsResponseCode ());
+      assertTrue (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      for (int i = 0; i < 100 && _reRead (aTx).getMlsOutboundTransactionID () == null; ++i)
+        ThreadHelper.sleep (50);
+      final String sMlsID = _assertOnePositiveMls (aTx, nBefore);
+      assertFalse (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      assertEquals (sMlsID, _assertOnePositiveMls (aTx, nBefore));
+    }
+  }
+
+  @Test
+  public void testPullSkipsUncorrelatedMls () throws Exception
+  {
+    _overrideConfig (APConfigurationProperties.FORWARDING_MLS_SKIP_UNCORRELATED, "true");
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      final IInboundTransaction aMls = _createUncorrelatedMls ();
+      assertTrue (InboundOrchestrator.forwardDocument (LOG_PREFIX, aMls).isSuccess ());
+      assertSame (EInboundStatus.NOT_FORWARDED, _reRead (aMls).getStatus ());
+    }
+  }
+
+  @Test
+  public void testPullDoesNotAcknowledgeDeferredVerification () throws Exception
+  {
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      final IInboundTransaction aTx = _createInboundTx ();
+      APJdbcMetaManager.getInboundTransactionMgr ().updateStatus (aTx.getID (), EInboundStatus.VERIFICATION_DEFERRED);
+      assertFalse (InboundOrchestrator.acknowledgePullDelivery (aTx.getID ()).isSuccess ());
+      assertSame (EInboundStatus.VERIFICATION_DEFERRED, _reRead (aTx).getStatus ());
+    }
+  }
+
+  @Test
+  public void testPullPreservesRejectedVerdictWhenForwarding () throws Exception
+  {
+    _overrideConfig (APConfigurationProperties.VERIFICATION_INBOUND_REJECTION_FORWARDING, "retry");
+    try (final AutoCloseable aMode = _usePullMode ())
+    {
+      final IInboundTransaction aRejected = _createInboundTx ();
+      assertSame (EContinue.CONTINUE,
+                  InboundOrchestrator.handleVerifierResult (LOG_PREFIX, aRejected, _createRejection ()));
+      assertFalse (_forwardAndWaitForMls (_reRead (aRejected), ESuccess.SUCCESS));
+      assertSame (EInboundStatus.FORWARDING, _reRead (aRejected).getStatus ());
+      assertSame (EVerificationResult.REJECTED, _reRead (aRejected).getVerificationResult ());
+    }
   }
 
   @Test

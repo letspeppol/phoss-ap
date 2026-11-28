@@ -69,6 +69,58 @@ public final class StartupCheckForwardingTest
     assertErrors (m_aCheck, 0, performCheck (m_aCheck, aMap));
   }
 
+  @NonNull
+  private static ICommonsMap <String, String> _createPullConfig ()
+  {
+    final ICommonsMap <String, String> ret = _base ();
+    ret.put (APConfigurationProperties.FORWARDING_MODE, "pull");
+    ret.put (APConfigurationProperties.PHASE4_API_REQUIREDTOKEN, "test-only-token");
+    return ret;
+  }
+
+  @Test
+  public void testPullRequiresAuthentication ()
+  {
+    final ICommonsMap <String, String> aMap = _createPullConfig ();
+    assertErrors (m_aCheck, 0, performCheck (m_aCheck, aMap));
+
+    aMap.remove (APConfigurationProperties.PHASE4_API_REQUIREDTOKEN);
+    assertErrors (m_aCheck, 1, performCheck (m_aCheck, aMap));
+  }
+
+  @Test
+  public void testPullIsPrimaryOnly ()
+  {
+    final ICommonsMap <String, String> aMap = _createPullConfig ();
+    aMap.put (_secondaryModeKey (1), "pull");
+    assertErrors (m_aCheck, 1, performCheck (m_aCheck, aMap));
+  }
+
+  @Test
+  public void testPullMlsCopyRequiresPushMode ()
+  {
+    final ICommonsMap <String, String> aMap = _createPullConfig ();
+    aMap.put (APConfigurationProperties.FORWARDING_MLS_COPY_ENABLED, "true");
+    assertErrors (m_aCheck, 1, performCheck (m_aCheck, aMap));
+
+    aMap.put (APConfigurationProperties.FORWARDING_MLS_COPY_MODE, "pull");
+    assertErrors (m_aCheck, 1, performCheck (m_aCheck, aMap));
+
+    aMap.put (APConfigurationProperties.FORWARDING_MLS_COPY_MODE, "filesystem");
+    assertErrors (m_aCheck, 0, performCheck (m_aCheck, aMap));
+  }
+
+  @Test
+  public void testPullRejectionForwardingPolicy ()
+  {
+    final ICommonsMap <String, String> aMap = _createPullConfig ();
+    aMap.put (APConfigurationProperties.VERIFICATION_INBOUND_REJECTION_FORWARDING, "best-effort");
+    assertErrors (m_aCheck, 1, performCheck (m_aCheck, aMap));
+
+    aMap.put (APConfigurationProperties.VERIFICATION_INBOUND_REJECTION_FORWARDING, "retry");
+    assertErrors (m_aCheck, 0, performCheck (m_aCheck, aMap));
+  }
+
   @Test
   public void testInvalidModes ()
   {

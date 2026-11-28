@@ -29,6 +29,7 @@ import com.helger.base.timing.StopWatch;
 import com.helger.collection.commons.ICommonsList;
 import com.helger.peppol.mls.EPeppolMLSResponseCode;
 import com.helger.peppol.sbdh.EPeppolMLSType;
+import com.helger.phoss.ap.api.codelist.EForwardingMode;
 import com.helger.phoss.ap.api.codelist.EInboundStatus;
 import com.helger.phoss.ap.api.codelist.EMlsSendingTrigger;
 import com.helger.phoss.ap.api.model.IInboundTransaction;
@@ -69,7 +70,10 @@ public final class RetryScheduler
       final OffsetDateTime aRecoveryDueDT = aNow.plus (APCoreConfig.getRecoveryGracePeriodInFlight ());
       final long nOutbound = APJdbcMetaManager.getOutboundTransactionMgr ()
                                               .markAllInFlightAsRecovering (aRecoveryDueDT);
-      final long nInbound = APJdbcMetaManager.getInboundTransactionMgr ().markAllInFlightAsRecovering (aRecoveryDueDT);
+      // Keep pending pull deliveries out of push recovery. Receive recovery remains active below.
+      final long nInbound = APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL ? 0
+                                                                                          : APJdbcMetaManager.getInboundTransactionMgr ()
+                                                                                                             .markAllInFlightAsRecovering (aRecoveryDueDT);
       if (nOutbound > 0 || nInbound > 0)
         LOGGER.info ("Marked " +
                      nOutbound +
@@ -328,6 +332,11 @@ public final class RetryScheduler
 
   private static void _retryInbound (@Nonnegative final int nBatchSize)
   {
+    // Pull handoffs wait for acknowledgement rather than entering the push retry loop.
+    // Receive processing and deferred verification have separate recovery paths.
+    if (APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL)
+      return;
+
     final var aInboundMgr = APJdbcMetaManager.getInboundTransactionMgr ();
     final StopWatch aSW = StopWatch.createdStarted ();
     int nProcessed = 0;
@@ -409,8 +418,10 @@ public final class RetryScheduler
    */
   private static void _sendMlsAfterApiTimeout (@Nonnegative final int nBatchSize)
   {
-    // Only the trigger mode "api" defers an MLS at all
-    if (APCoreConfig.getMlsSendingTrigger () != EMlsSendingTrigger.API)
+    // Pull also defers positive delivery MLS in auto mode until C4 ACK. Keep the reception-based
+    // SLA fallback active while collection waits, without completing or failing the delivery.
+    if (APCoreConfig.getMlsSendingTrigger () != EMlsSendingTrigger.API &&
+        APCoreMetaManager.getForwardingMode () != EForwardingMode.PULL)
       return;
 
     // Nothing to answer if MLS sending is globally disabled
@@ -434,7 +445,8 @@ public final class RetryScheduler
                                                                   .getCurrentDateTimeUTC ()
                                                                   .minus (aTimeout);
         final ICommonsList <IInboundTransaction> aTransactions = aInboundMgr.getAllForMlsApiTimeout (nBatchSize,
-                                                                                                     aMaxAS4Timestamp);
+                                                                                                   aMaxAS4Timestamp,
+                                                                                                   APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL);
 
         if (aTransactions.isNotEmpty ())
         {
@@ -464,7 +476,14 @@ public final class RetryScheduler
             nProcessed++;
             try
             {
-              MlsHandler.triggerSendingInboundResultMls (aInboundTx, aOutcome);
+              // Pending collection is not confirmed C4 delivery, even if the configured API
+              // fallback is AP. AB acknowledges AP custody only. The normal atomic MLS slot
+              // arbitrates against a concurrent ACK; it never sends a second outcome later.
+              final boolean bPendingPull = APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL &&
+                                           aInboundTx.getStatus () == EInboundStatus.FORWARDING;
+              final MlsOutcome aFallbackOutcome = bPendingPull ? MlsOutcome.acknowledging ("Durably retained by the AP; awaiting C4 pull acknowledgement")
+                                                               : aOutcome;
+              MlsHandler.triggerSendingInboundResultMls (aInboundTx, aFallbackOutcome);
             }
             catch (final Exception ex)
             {

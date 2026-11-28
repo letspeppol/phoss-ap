@@ -62,8 +62,10 @@ import com.helger.phoss.ap.api.IInboundForwardingAttemptManager;
 import com.helger.phoss.ap.api.IInboundTransactionManager;
 import com.helger.phoss.ap.api.IOutboundTransactionManager;
 import com.helger.phoss.ap.api.codelist.EDuplicateDetectionMode;
+import com.helger.phoss.ap.api.codelist.EForwardingMode;
 import com.helger.phoss.ap.api.codelist.EInboundStatus;
 import com.helger.phoss.ap.api.codelist.EMlsSendingTrigger;
+import com.helger.phoss.ap.api.codelist.EReportingStatus;
 import com.helger.phoss.ap.api.codelist.EVerificationFailMode;
 import com.helger.phoss.ap.api.codelist.EVerificationIssueLevel;
 import com.helger.phoss.ap.api.codelist.EVerificationOutcomeCategory;
@@ -1077,6 +1079,12 @@ public final class InboundOrchestrator
   private static CompletableFuture <Void> _sendPositiveMlsAfterForwarding (@NonNull final IInboundTransaction aInboundTx,
                                                                            @Nullable final ICommonsList <MlsOutcomeIssue> aMlsWarnings)
   {
+    // Queueing is successful AP processing, not successful C4 delivery. Only ACK may trigger
+    // the positive MLS in pull mode. Callers may still hold the pre-enqueue transaction snapshot.
+    if (APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL &&
+        aInboundTx.getStatus () != EInboundStatus.FORWARDED)
+      return null;
+
     if (isMlsSuppressedAfterRejection (aInboundTx))
     {
       // The document was forwarded although it was rejected - the negative MLS (RE) went out when
@@ -1565,8 +1573,8 @@ public final class InboundOrchestrator
    *        Log message prefix for traceability. May not be <code>null</code>.
    * @param aInboundTx
    *        The inbound transaction to forward. May not be <code>null</code>.
-   * @return {@link ESuccess#SUCCESS} if forwarding succeeded or was deliberately skipped,
-   *         {@link ESuccess#FAILURE} otherwise.
+   * @return {@link ESuccess#SUCCESS} if forwarding succeeded, was deliberately skipped, or a
+   *         pull handoff was durably queued (not delivered). {@link ESuccess#FAILURE} otherwise.
    */
   @NonNull
   public static ESuccess forwardDocument (@NonNull final String sLogPrefix,
@@ -1600,6 +1608,11 @@ public final class InboundOrchestrator
                               "Secondary forwarding");
       return ESuccess.SUCCESS;
     }
+
+    // Pull has no active delivery attempt: after AP preparation, persist the unfinished handoff
+    // and return. Listing/downloading never changes this status. Only C4 ACK completes it.
+    if (APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL)
+      return aTxMgr.updateStatusAndNextRetry (aInboundTx.getID (), EInboundStatus.FORWARDING, null, null);
 
     boolean bForwardSuccess = false;
     try (final ITelemetrySpan aSpan = Telemetry.startSpan (CPhossAPOtel.SPAN_INBOUND_FORWARD,
@@ -1682,33 +1695,8 @@ public final class InboundOrchestrator
               aTxMgr.updateStatusCompleted (aInboundTx.getID (), EInboundStatus.FORWARDED);
               LOGGER.info (sLogPrefix + "Forwarding successful for transaction '" + aInboundTx.getID () + "'");
 
-              final OffsetDateTime aReceivedDT = aInboundTx.getAS4Timestamp ();
-              final Duration aForwardingDuration = aReceivedDT != null ? Duration.between (aReceivedDT,
-                                                                                           aTimestampMgr.getCurrentDateTimeUTC ())
-                                                                       : null;
-              final boolean bIsRetry = aInboundTx.getAttemptCount () > 0;
-              for (final var aHandler : APCoreMetaManager.getAllLifecycleHandlers ())
-              {
-                aHandler.onInboundDocumentForwarded (aInboundTx.getID (),
-                                                     aInboundTx.getSbdhInstanceID (),
-                                                     aForwardingDuration,
-                                                     bIsRetry,
-                                                     aInboundTx.getVerificationResult ());
-              }
-
               bForwardSuccess = true;
-
-              _storeInboundReporting (sLogPrefix, aInboundTx, aResult.getCountryCodeC4 ());
-
-              // Fire-and-forget dispatch to all configured secondary forwarders. Failures are
-              // logged
-              // only - no retry, no SLA, no effect on the inbound transaction status.
-              _dispatchFireAndForget (sLogPrefix,
-                                      aInboundTx,
-                                      APCoreMetaManager.getAllSecondaryForwarders (),
-                                      "forward-secondary",
-                                      CPhossAPOtel.SPAN_INBOUND_FORWARD_SECONDARY,
-                                      "Secondary forwarding");
+              _onForwardingCompleted (sLogPrefix, aInboundTx, aResult.getCountryCodeC4 ());
 
               return ESuccess.SUCCESS;
             }
@@ -1800,6 +1788,78 @@ public final class InboundOrchestrator
     }
 
     return bForwardSuccess ? ESuccess.SUCCESS : ESuccess.FAILURE;
+  }
+
+  /**
+   * Invoke the successful-forwarding callbacks, store reporting information and dispatch secondary
+   * forwarders. Shared by synchronous push completion and the first successful pull acknowledgement.
+   *
+   * @param sLogPrefix
+   *        Log message prefix for traceability. May not be <code>null</code>.
+   * @param aInboundTx
+   *        The completed inbound transaction. May not be <code>null</code>.
+   * @param sCountryCodeC4
+   *        The C4 country code, or <code>null</code> to use the configured resolution.
+   */
+  private static void _onForwardingCompleted (@NonNull final String sLogPrefix,
+                                              @NonNull final IInboundTransaction aInboundTx,
+                                              @Nullable final String sCountryCodeC4)
+  {
+    final OffsetDateTime aReceivedDT = aInboundTx.getAS4Timestamp ();
+    final Duration aForwardingDuration = aReceivedDT != null ? Duration.between (aReceivedDT,
+                                                                                 APBasicMetaManager.getTimestampMgr ()
+                                                                                                   .getCurrentDateTimeUTC ())
+                                                             : null;
+    final boolean bIsRetry = aInboundTx.getAttemptCount () > 0;
+    for (final var aHandler : APCoreMetaManager.getAllLifecycleHandlers ())
+    {
+      aHandler.onInboundDocumentForwarded (aInboundTx.getID (),
+                                           aInboundTx.getSbdhInstanceID (),
+                                           aForwardingDuration,
+                                           bIsRetry,
+                                           aInboundTx.getVerificationResult ());
+    }
+
+    if (APCoreMetaManager.getForwardingMode () != EForwardingMode.PULL ||
+        aInboundTx.getReportingStatus () == EReportingStatus.PENDING)
+      _storeInboundReporting (sLogPrefix, aInboundTx, sCountryCodeC4);
+
+    // Secondary failures do not affect delivery status and are not retried.
+    _dispatchFireAndForget (sLogPrefix,
+                            aInboundTx,
+                            APCoreMetaManager.getAllSecondaryForwarders (),
+                            "forward-secondary",
+                            CPhossAPOtel.SPAN_INBOUND_FORWARD_SECONDARY,
+                            "Secondary forwarding");
+  }
+
+  /**
+   * Complete a pull handoff. Only the caller that atomically completes the delivery invokes
+   * completion effects. These effects run after the status commit and may be omitted if the
+   * process stops in between. Repeated acknowledgements do not repeat or repair them.
+   *
+   * @param sTransactionID
+   *        The immutable AP transaction ID. May not be <code>null</code>.
+   * @return {@link ESuccess#SUCCESS} only for the first acknowledgement;
+   *         {@link ESuccess#FAILURE} if pull mode is disabled or the ID is unknown, ineligible or
+   *         already acknowledged.
+   * @since 0.15.0
+   */
+  @NonNull
+  public static ESuccess acknowledgePullDelivery (@NonNull final String sTransactionID)
+  {
+    if (APCoreMetaManager.getForwardingMode () != EForwardingMode.PULL)
+      return ESuccess.FAILURE;
+    final IInboundTransactionManager aTxMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    if (aTxMgr.acknowledgePullDelivery (sTransactionID).isFailure ())
+      return ESuccess.FAILURE;
+
+    final IInboundTransaction aTx = aTxMgr.getByIDIncludingArchive (sTransactionID);
+    if (aTx == null)
+      throw new IllegalStateException ("Acknowledged pull transaction disappeared: " + sTransactionID);
+    _onForwardingCompleted ("[Pull ACK] ", aTx, aTx.getC4CountryCode ());
+    _sendPositiveMlsAfterForwarding (aTx, getStoredMlsWarnings (aTx));
+    return ESuccess.SUCCESS;
   }
 
   /**

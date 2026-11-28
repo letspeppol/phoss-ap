@@ -18,7 +18,7 @@ It is a Spring Boot application that handles all the relevant Peppol specificati
 * Peppol MLS specification - using [peppol-mls](https://github.com/phax/peppol-commons)
 
 Features include:
-* Inbound document reception with configurable forwarding (HTTP, S3, SFTP)
+* Inbound document reception with configurable forwarding (HTTP, S3, SFTP) and opt-in [native REST pull delivery](docs/native-rest-pull.md)
 * Outbound document sending with automatic SMP lookup and SBDH creation
 * Retry with exponential backoff and circuit breaker for both sending and forwarding
 * Optional document validation via external [verification service](https://github.com/phax/phorm)

@@ -89,6 +89,7 @@ public final class DocumentForwarderFactory
       case SFTP -> new SftpDocumentForwarder ();
       case FILESYSTEM -> new FilesystemDocumentForwarder ();
       case SPI -> _createSPIForwarder (aConfig, sKeyPrefix);
+      case PULL -> new PullDocumentForwarder ();
     };
   }
 }

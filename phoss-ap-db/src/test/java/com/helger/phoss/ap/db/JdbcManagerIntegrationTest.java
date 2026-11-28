@@ -25,8 +25,10 @@ import static org.junit.Assert.assertTrue;
 import java.time.OffsetDateTime;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.jspecify.annotations.NonNull;
@@ -37,6 +39,7 @@ import com.helger.base.state.EChange;
 import com.helger.base.state.EContinue;
 import com.helger.base.timing.StopWatch;
 import com.helger.base.wrapper.Wrapper;
+import com.helger.collection.commons.CommonsArrayList;
 import com.helger.collection.commons.ICommonsList;
 import com.helger.db.api.helper.DBSystemHelper;
 import com.helger.db.jdbc.callback.ConstantPreparedStatementDataProvider;
@@ -79,6 +82,174 @@ public final class JdbcManagerIntegrationTest
 {
   @ClassRule
   public static final ScopeTestRule RULE = new ScopeTestRule ();
+
+  @NonNull
+  private static String _createPullCandidate (@NonNull final String sReceiverID)
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    return aMgr.newTransactionBuilder ()
+               .incomingID (_uniqueID ())
+               .c2SeatID ("POP000001")
+               .c3SeatID ("POP000002")
+               .signingCertCN ("CN=Test")
+               .senderID ("iso6523-actorid-upis::9915:sender")
+               .receiverID (sReceiverID)
+               .docTypeID ("busdox-docid-qns::urn:test:invoice")
+               .processID ("cenbii-procid-ubl::urn:test:process")
+               .documentPath ("/tmp/pull-original.sbd")
+               .documentSize (42)
+               .documentHash ("original-hash")
+               .as4MessageID (_uniqueID ())
+               .as4Timestamp (_now ())
+               .sbdhInstanceID (_uniqueID ())
+               .c1CountryCode ("DE")
+               .mlsType (EPeppolMLSType.ALWAYS_SEND)
+               .create ();
+  }
+
+  // Simulate the status update made at the end of AP processing in pull mode.
+  private static void _queuePull (@NonNull final String sID)
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    assertTrue (aMgr.updateStatusAndNextRetry (sID, EInboundStatus.FORWARDING, null, null).isSuccess ());
+  }
+
+  @Test
+  public void testPullAtomicEligibilityAndAcknowledgement ()
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    final String sID = _createInboundTx ();
+    assertFalse (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+    aMgr.updateStatusAndNextRetry (sID, EInboundStatus.FORWARDING, _now (), "stale error");
+    assertNull (aMgr.getByID (sID).getCompletedDT ());
+    assertTrue (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+    final IInboundTransaction aDone = aMgr.getByID (sID);
+    assertEquals (EInboundStatus.FORWARDED, aDone.getStatus ());
+    assertNotNull (aDone.getCompletedDT ());
+    assertNull (aDone.getNextRetryDT ());
+    assertNull (aDone.getErrorDetails ());
+    assertEquals (0, aDone.getAttemptCount ());
+    assertFalse (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+    assertEquals (aDone.getCompletedDT (), aMgr.getByID (sID).getCompletedDT ());
+    assertTrue (APJdbcMetaManager.getInboundForwardingAttemptMgr ().getByTransactionID (sID).isEmpty ());
+    assertFalse (aMgr.acknowledgePullDelivery (UUID.randomUUID ().toString ()).isSuccess ());
+  }
+
+  @Test
+  public void testPullConcurrentAckHasOneWinner () throws Exception
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    final String sID = _createInboundTx ();
+    _queuePull (sID);
+    final ExecutorService aES = Executors.newFixedThreadPool (4);
+    try
+    {
+      final CountDownLatch aStart = new CountDownLatch (1);
+      final ICommonsList <Future <Boolean>> aResults = new CommonsArrayList <> ();
+      for (int i = 0; i < 8; ++i)
+      {
+        aResults.add (aES.submit (() -> {
+          aStart.await ();
+          return Boolean.valueOf (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+        }));
+      }
+      aStart.countDown ();
+
+      int nWinners = 0;
+      for (final Future <Boolean> aResult : aResults)
+        if (aResult.get (30, TimeUnit.SECONDS).booleanValue ())
+          ++nWinners;
+      assertEquals (1, nWinners);
+      assertEquals (EInboundStatus.FORWARDED, aMgr.getByID (sID).getStatus ());
+      assertTrue (APJdbcMetaManager.getInboundForwardingAttemptMgr ().getByTransactionID (sID).isEmpty ());
+    }
+    finally
+    {
+      aES.shutdownNow ();
+    }
+  }
+
+  @Test
+  public void testPullKeysetSurvivesAckAndArchivedCursor ()
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    final String sReceiver = "iso6523-actorid-upis::9915:" + UUID.randomUUID ();
+    final ICommonsList <String> aIDs = new CommonsArrayList <> ();
+    for (int i = 0; i < 3; ++i)
+    {
+      final String sID = _createPullCandidate (sReceiver);
+      _queuePull (sID);
+      aIDs.add (sID);
+    }
+    aIDs.sort (String::compareTo);
+    final ICommonsList <IInboundTransaction> aFirst = aMgr.getPendingPullDeliveries (null, sReceiver, 1);
+    assertEquals (aIDs.getFirst (), aFirst.getFirst ().getID ());
+    final String sCursor = aFirst.getFirst ().getID ();
+    assertTrue (aMgr.acknowledgePullDelivery (sCursor).isSuccess ());
+    aMgr.updateReportingStatus (sCursor, EReportingStatus.EXCLUDED);
+    assertTrue (APJdbcMetaManager.getArchivalMgr ().archiveInboundTransaction (sCursor, false).isSuccess ());
+    assertNull (aMgr.getByID (sCursor));
+    assertEquals (aIDs.subList (1, 3),
+                  aMgr.getPendingPullDeliveries (sCursor, sReceiver, 2).getAllMapped (IInboundTransaction::getID));
+    assertTrue (aMgr.getPendingPullDeliveries (null, sReceiver + "-other", 1).isEmpty ());
+    assertEquals (2, aMgr.getPendingPullDeliveries (null, sReceiver, 10).size ());
+  }
+
+  @Test
+  public void testPullReportingIndependentAndStockArchival ()
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    for (final EReportingStatus eReporting : EReportingStatus.values ())
+    {
+      final String sReceiver = "iso6523-actorid-upis::9915:" + UUID.randomUUID ();
+      final String sID = _createPullCandidate (sReceiver);
+      aMgr.updateC4CountryCode (sID, "BE");
+      aMgr.updateReportingStatus (sID, eReporting);
+      _queuePull (sID);
+      assertEquals (sID, aMgr.getPendingPullDeliveries (null, sReceiver, 1).getFirst ().getID ());
+      assertFalse (APJdbcMetaManager.getArchivalMgr ().archiveInboundTransaction (sID, false).isSuccess ());
+      assertTrue (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+      if (eReporting == EReportingStatus.PENDING)
+        aMgr.updateReportingStatus (sID, EReportingStatus.REPORTED);
+      assertTrue (APJdbcMetaManager.getArchivalMgr ().archiveInboundTransaction (sID, false).isSuccess ());
+      final IInboundTransaction aArchived = aMgr.getByIDIncludingArchive (sID);
+      assertEquals (EInboundStatus.FORWARDED, aArchived.getStatus ());
+      assertNotNull (aArchived.getCompletedDT ());
+      assertFalse (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+    }
+  }
+
+  @Test
+  public void testPullCannotAcknowledgeUnfinishedOrRejectedProcessing ()
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    for (final EInboundStatus eStatus : new EInboundStatus [] { EInboundStatus.VERIFICATION_DEFERRED,
+                                                              EInboundStatus.REJECTED,
+                                                              EInboundStatus.NOT_FORWARDED,
+                                                              EInboundStatus.PERMANENTLY_FAILED })
+    {
+      final String sID = _createInboundTx ();
+      aMgr.updateStatus (sID, eStatus);
+      assertFalse (aMgr.acknowledgePullDelivery (sID).isSuccess ());
+      assertEquals (eStatus, aMgr.getByID (sID).getStatus ());
+    }
+  }
+
+  @Test
+  public void testPullPendingIsEligibleForMlsSlaFallback ()
+  {
+    final IInboundTransactionManager aMgr = APJdbcMetaManager.getInboundTransactionMgr ();
+    final String sID = _createInboundTx ();
+    _queuePull (sID);
+    assertTrue (aMgr.getAllForMlsApiTimeout (500, _now ().plusDays (1), true)
+                   .containsAny (aTx -> sID.equals (aTx.getID ())));
+
+    // The push fallback must still exclude in-flight forwarding attempts.
+    assertFalse (aMgr.getAllForMlsApiTimeout (500, _now ().plusDays (1)).containsAny (aTx -> sID.equals (aTx.getID ())));
+    aMgr.updateVerificationResult (sID, EVerificationResult.REJECTED, null);
+    assertFalse (aMgr.getAllForMlsApiTimeout (500, _now ().plusDays (1), true)
+                    .containsAny (aTx -> sID.equals (aTx.getID ())));
+  }
 
   private static String _uniqueID ()
   {

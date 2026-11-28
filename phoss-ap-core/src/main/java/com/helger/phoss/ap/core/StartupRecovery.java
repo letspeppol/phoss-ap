@@ -19,6 +19,7 @@ package com.helger.phoss.ap.core;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.helger.phoss.ap.api.codelist.EForwardingMode;
 import com.helger.phoss.ap.api.codelist.EInboundStatus;
 import com.helger.phoss.ap.api.codelist.EOutboundStatus;
 import com.helger.phoss.ap.basic.APBasicMetaManager;
@@ -92,6 +93,11 @@ public final class StartupRecovery
     for (final var aTx : aForwardingTxs)
     {
       final EInboundStatus eStatus = aTx.getStatus ();
+      // Pull forwarding rows intentionally wait for C4 and are not interrupted push attempts.
+      // Outstanding push work must be drained before changing the AP-wide forwarding mode.
+      if (APCoreMetaManager.getForwardingMode () == EForwardingMode.PULL &&
+          (eStatus == EInboundStatus.FORWARDING || eStatus == EInboundStatus.RECOVERING))
+        continue;
       if (eStatus == EInboundStatus.FORWARDING || eStatus == EInboundStatus.RECOVERING)
       {
         aInboundMgr.updateStatusAndRetry (aTx.getID (),

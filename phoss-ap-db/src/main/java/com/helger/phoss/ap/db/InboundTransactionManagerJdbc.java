@@ -221,6 +221,76 @@ public class InboundTransactionManagerJdbc extends AbstractAPJdbcManager impleme
   }
 
   /** {@inheritDoc} */
+  @Nullable
+  public IInboundTransaction getByIDIncludingArchive (@NonNull final String sID)
+  {
+    final IInboundTransaction aTx = getByID (sID);
+    if (aTx != null)
+      return aTx;
+
+    final ICommonsList <DBResultRow> aRows = newExecutor ().queryAll ("SELECT " +
+                                                                      COLS +
+                                                                      " FROM " +
+                                                                      m_sTableName +
+                                                                      "_archive WHERE id=?",
+                                                                      new ConstantPreparedStatementDataProvider (sID));
+    return aRows != null && aRows.size () == 1 ? new InboundTransactionRow (aRows.getFirstOrNull ()) : null;
+  }
+
+  /** {@inheritDoc} */
+  @NonNull
+  public ESuccess acknowledgePullDelivery (@NonNull final String sID)
+  {
+    // Only the caller that changes the status may invoke completion effects. ACKs do not create
+    // forwarding-attempt history.
+    final long nRowsAffected = newExecutor ().insertOrUpdateOrDelete ("UPDATE " +
+                                                                      m_sTableName +
+                                                                      " SET status=?, completed_dt=?, next_retry_dt=NULL, error_details=NULL" +
+                                                                      " WHERE id=? AND status=?",
+                                                                      new ConstantPreparedStatementDataProvider (EInboundStatus.FORWARDED.getID (),
+                                                                                                                 DBValueHelper.toTimestamp (now ()),
+                                                                                                                 sID,
+                                                                                                                 EInboundStatus.FORWARDING.getID ()));
+    if (nRowsAffected < 0)
+      throw new IllegalStateException ("Failed to acknowledge pull delivery");
+    return ESuccess.valueOf (nRowsAffected == 1);
+  }
+
+  /** {@inheritDoc} */
+  @NonNull
+  public ICommonsList <IInboundTransaction> getPendingPullDeliveries (@Nullable final String sAfterID,
+                                                                     @Nullable final String sReceiverID,
+                                                                     final int nLimit)
+  {
+    ValueEnforcer.isGT0 (nLimit, "Limit");
+    if (nLimit > 501)
+      throw new IllegalArgumentException ("Limit must not exceed 501");
+    final ConstantPreparedStatementDataProvider aParams = new ConstantPreparedStatementDataProvider (EInboundStatus.FORWARDING.getID ());
+    String sWhere = " WHERE status=?";
+    if (sAfterID != null)
+    {
+      sWhere += " AND id > ?";
+      aParams.addValue (sAfterID);
+    }
+    if (sReceiverID != null)
+    {
+      sWhere += " AND receiver_id=?";
+      aParams.addValue (sReceiverID);
+    }
+    final ICommonsList <DBResultRow> aRows = newExecutor ().queryAll ("SELECT " +
+                                                                      COLS +
+                                                                      " FROM " +
+                                                                      m_sTableName +
+                                                                      sWhere +
+                                                                      " ORDER BY id LIMIT " +
+                                                                      nLimit,
+                                                                      aParams);
+    if (aRows == null)
+      throw new IllegalStateException ("Failed to query pending pull deliveries");
+    return aRows.getAllMapped (InboundTransactionRow::new);
+  }
+
+  /** {@inheritDoc} */
   public boolean containsTransactionWithID (@NonNull final String sID)
   {
     final long nAffectedRows = newExecutor ().queryCount ("SELECT COUNT(*)" + " FROM " + m_sTableName + " WHERE id=?",
@@ -701,6 +771,15 @@ public class InboundTransactionManagerJdbc extends AbstractAPJdbcManager impleme
   public ICommonsList <IInboundTransaction> getAllForMlsApiTimeout (@Nonnegative final int nBatchSize,
                                                                     @NonNull final OffsetDateTime aMaxAS4Timestamp)
   {
+    return getAllForMlsApiTimeout (nBatchSize, aMaxAS4Timestamp, false);
+  }
+
+  /** {@inheritDoc} */
+  @NonNull
+  public ICommonsList <IInboundTransaction> getAllForMlsApiTimeout (@Nonnegative final int nBatchSize,
+                                                                 @NonNull final OffsetDateTime aMaxAS4Timestamp,
+                                                                 final boolean bIncludeForwarding)
+  {
     ValueEnforcer.isGT0 (nBatchSize, "BatchSize");
     ValueEnforcer.notNull (aMaxAS4Timestamp, "MaxAS4Timestamp");
 
@@ -716,7 +795,7 @@ public class InboundTransactionManagerJdbc extends AbstractAPJdbcManager impleme
                                                                       COLS +
                                                                       " FROM " +
                                                                       m_sTableName +
-                                                                      " WHERE status=? AND mls_response_code IS NULL" +
+                                                                      " WHERE status IN (?,?) AND mls_response_code IS NULL" +
                                                                       " AND as4_timestamp < ?" +
                                                                       " AND mls_type <> ?" +
                                                                       " AND NOT (doc_type_id=? AND process_id=?)" +
@@ -727,6 +806,7 @@ public class InboundTransactionManagerJdbc extends AbstractAPJdbcManager impleme
                                                                       nBatchSize +
                                                                       m_sForUpdateSkipLocked,
                                                                       new ConstantPreparedStatementDataProvider (EInboundStatus.FORWARDED.getID (),
+                                                                                                                 (bIncludeForwarding ? EInboundStatus.FORWARDING : EInboundStatus.FORWARDED).getID (),
                                                                                                                  DBValueHelper.toTimestamp (aMaxAS4Timestamp),
                                                                                                                  EPeppolMLSType.FAILURE_ONLY.getID (),
                                                                                                                  EPredefinedDocumentTypeIdentifier.PEPPOL_MLS_1_0.getURIEncoded (),

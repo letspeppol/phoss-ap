@@ -43,9 +43,9 @@ public enum EInboundStatus implements IHasID <String>
    * @since 0.12.0
    */
   VERIFICATION_DEFERRED ("verification_deferred"),
-  /** Forwarding to Receiver Backend (C3) is currently in progress. */
+  /** Unfinished C4 handoff: active push delivery, or durable pull delivery awaiting C4 ACK. */
   FORWARDING ("forwarding"),
-  /** Successfully forwarded to Receiver Backend (C3). */
+  /** Successfully handed to C4; in pull mode C4 explicitly acknowledged durable import. */
   FORWARDED ("forwarded"),
   /** Last forwarding attempt failed &mdash; scheduled for retry. */
   FORWARD_FAILED ("forward_failed"),

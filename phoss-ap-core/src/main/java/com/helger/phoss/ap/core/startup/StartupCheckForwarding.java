@@ -114,6 +114,19 @@ public class StartupCheckForwarding extends AbstractAPStartupCheck
       return;
     }
 
+    if (eMode == EForwardingMode.PULL)
+    {
+      if (!APConfigurationProperties.FORWARDING_MODE.equals (aSlot.modeConfigKey ()))
+        addError (aErrors, "Pull is only supported for the primary forwarder, not " + aSlot.description ());
+      else
+      {
+        if (StringHelper.isEmpty (aConfig.getAsString (APConfigurationProperties.PHASE4_API_REQUIREDTOKEN)))
+          addError (aErrors, "Pull delivery requires the existing phase4.api.requiredtoken API-token security");
+        if ("best-effort".equals (aConfig.getAsString (APConfigurationProperties.VERIFICATION_INBOUND_REJECTION_FORWARDING)))
+          addError (aErrors, "Pull delivery cannot make terminal best-effort copies; use rejection-forwarding=none or retry");
+      }
+    }
+
     if (eMode == EForwardingMode.SPI)
     {
       final String sIDKey = aSlot.configPrefix () + APConfigurationProperties.FORWARDING_SPI_ID_SUFFIX;
@@ -159,8 +172,15 @@ public class StartupCheckForwarding extends AbstractAPStartupCheck
                          " are configured.");
 
     final ForwarderConfigSlot aMlsCopySlot = ForwarderConfigSlot.getMlsCopy (aConfig);
-    // If the primary configuration is reused, it was already checked
-    if (aMlsCopySlot != null && !aMlsCopySlot.isUsingPrimaryConfig ())
-      _checkSlot (aConfig, aMlsCopySlot, aAllProviders, aErrors);
+    // A generated MLS copy has no inbound transaction to acknowledge. In pull mode an explicitly
+    // configured push sink is required instead of reusing the primary configuration.
+    if (aMlsCopySlot != null)
+    {
+      if (aMlsCopySlot.isUsingPrimaryConfig () && aMlsCopySlot.mode () == EForwardingMode.PULL)
+        addError (aErrors, "MLS copies require an explicit non-pull forwarding.mls-copy.mode in pull mode");
+      else
+        if (!aMlsCopySlot.isUsingPrimaryConfig ())
+          _checkSlot (aConfig, aMlsCopySlot, aAllProviders, aErrors);
+    }
   }
 }
