@@ -186,6 +186,16 @@ public final class APCoreConfig
   }
 
   /**
+   * @return The optional SHA-256 certificate fingerprint for TEST loopback. May be <code>null</code>
+   *         if the normal Peppol CA policy should be used.
+   */
+  @Nullable
+  public static String getOutboundDevLoopbackCertificateSha256 ()
+  {
+    return _getConfig ().getAsString (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256);
+  }
+
+  /**
    * @return The configured Peppol network stage (production or test). May be <code>null</code> if
    *         not configured.
    */

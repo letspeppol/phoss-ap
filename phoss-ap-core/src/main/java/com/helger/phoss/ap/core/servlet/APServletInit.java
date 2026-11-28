@@ -56,6 +56,7 @@ import com.helger.phoss.ap.api.codelist.EReceiverCheckMode;
 import com.helger.phoss.ap.api.config.APConfigProvider;
 import com.helger.phoss.ap.basic.APBasicConfig;
 import com.helger.phoss.ap.basic.APBasicMetaManager;
+import com.helger.phoss.ap.core.APCertificateTrust;
 import com.helger.phoss.ap.core.APCoreConfig;
 import com.helger.phoss.ap.core.APCoreMetaManager;
 import com.helger.phoss.ap.core.SMPClientManager;
@@ -68,7 +69,6 @@ import com.helger.phoss.ap.core.job.RetryScheduler;
 import com.helger.phoss.ap.core.phase4.APAS4ManagerFactory;
 import com.helger.phoss.ap.core.startup.APStartupCheckManager;
 import com.helger.phoss.ap.core.startup.APStartupCheckRunner;
-import com.helger.phoss.ap.core.startup.StartupCheckPeppolAPCertificate;
 import com.helger.phoss.ap.db.APJdbcMetaManager;
 import com.helger.photon.io.WebFileIO;
 import com.helger.security.revocation.CertificateRevocationCheckerDefaults;
@@ -251,7 +251,9 @@ public class APServletInit
     final X509Certificate aAPCert = (X509Certificate) aPKE.getCertificate ();
 
     // Must be set independent on the enabled/disable status
-    Phase4PeppolDefaultReceiverConfiguration.setAPCAChecker (StartupCheckPeppolAPCertificate.getAPCAChecker (ePeppolStage));
+    Phase4PeppolDefaultReceiverConfiguration.setAPCAChecker (APCertificateTrust.createChecker (ePeppolStage));
+    if (APCoreConfig.getOutboundDevLoopbackCertificateSha256 () != null)
+      LOGGER.warn ("Using a pinned AS4 certificate for Peppol TEST loopback. Keep this AP on an isolated network.");
 
     // Eventually enable the receiver check, so that for each incoming request
     // the validity is crosscheck against the owning SMP

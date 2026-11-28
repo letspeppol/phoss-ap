@@ -27,12 +27,12 @@ import com.helger.annotation.style.VisibleForTesting;
 import com.helger.base.enforce.ValueEnforcer;
 import com.helger.base.state.ETriState;
 import com.helger.diagnostics.error.list.ErrorList;
-import com.helger.peppol.security.PeppolTrustedCA;
 import com.helger.peppol.servicedomain.EPeppolNetwork;
 import com.helger.phase4.crypto.AS4CryptoFactoryConfiguration;
 import com.helger.phase4.crypto.AS4CryptoFactoryInMemoryKeyStore;
 import com.helger.phase4.mgr.MetaAS4Manager;
 import com.helger.phoss.ap.api.codelist.EAPStartupCheckPhase;
+import com.helger.phoss.ap.core.APCertificateTrust;
 import com.helger.phoss.ap.core.APCoreConfig;
 import com.helger.security.certificate.ECertificateCheckResult;
 import com.helger.security.certificate.TrustedCAChecker;
@@ -41,7 +41,8 @@ import com.helger.security.certificate.TrustedCAChecker;
  * Check that the certificate of the configured AS4 private key is a Peppol AP certificate of the
  * configured Peppol stage. Runs in {@link EAPStartupCheckPhase#POST_INIT} after
  * {@link StartupCheckAS4KeyStore}. If the private key cannot be loaded, this check reports nothing,
- * because {@link StartupCheckAS4KeyStore} already did.
+ * because {@link StartupCheckAS4KeyStore} already did. An explicitly configured TEST loopback pin
+ * replaces the Peppol CA policy with an exact certificate match for that lab.
  * <p>
  * For unit tests only, the system property {@value #SYSTEM_PROPERTY_SKIP} can be set to
  * <code>true</code> to downgrade an invalid certificate to a warning.
@@ -84,12 +85,12 @@ public class StartupCheckPeppolAPCertificate extends AbstractAPStartupCheck
   /**
    * @param ePeppolStage
    *        The Peppol stage. May not be <code>null</code>.
-   * @return The checker for Peppol AP certificates of the provided stage. Never <code>null</code>.
+   * @return The configured AP certificate checker for the provided stage. Never <code>null</code>.
    */
   @NonNull
   public static TrustedCAChecker getAPCAChecker (@NonNull final EPeppolNetwork ePeppolStage)
   {
-    return ePeppolStage.isProduction () ? PeppolTrustedCA.peppolProductionAP () : PeppolTrustedCA.peppolTestAP ();
+    return APCertificateTrust.createChecker (ePeppolStage);
   }
 
   public void performCheck (@NonNull final ErrorList aErrors)
@@ -99,6 +100,17 @@ public class StartupCheckPeppolAPCertificate extends AbstractAPStartupCheck
     {
       // Cannot happen after a successful PRE_INIT phase, but the check may also run on its own
       addError (aErrors, "The Peppol Stage configuration is missing or invalid");
+      return;
+    }
+
+    final TrustedCAChecker aChecker;
+    try
+    {
+      aChecker = APCertificateTrust.createChecker (ePeppolStage);
+    }
+    catch (final IllegalArgumentException ex)
+    {
+      addError (aErrors, ex.getMessage ());
       return;
     }
 
@@ -115,12 +127,17 @@ public class StartupCheckPeppolAPCertificate extends AbstractAPStartupCheck
     // Check the configured Peppol AP certificate
     // * No caching
     // * Use global certificate check mode
-    final ECertificateCheckResult eCheckResult = getAPCAChecker (ePeppolStage).checkCertificate (aAPCert,
-                                                                                               m_aNowSupplier.get (),
-                                                                                               ETriState.FALSE,
-                                                                                               null);
+    final ECertificateCheckResult eCheckResult = aChecker.checkCertificate (aAPCert,
+                                                                         m_aNowSupplier.get (),
+                                                                         ETriState.FALSE,
+                                                                         null);
     if (eCheckResult.isInvalid ())
     {
+      if (APCoreConfig.getOutboundDevLoopbackCertificateSha256 () != null)
+      {
+        addError (aErrors, "The configured AS4 certificate did not pass the TEST loopback pin check: " + eCheckResult);
+        return;
+      }
       if ("true".equals (System.getProperty (SYSTEM_PROPERTY_SKIP)))
         addWarning (aErrors,
                     "The provided certificate is not a Peppol AP certificate (check result: " +

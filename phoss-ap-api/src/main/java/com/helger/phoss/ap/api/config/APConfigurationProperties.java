@@ -549,6 +549,7 @@ public final class APConfigurationProperties
   // Outbound local development loopback
   public static final String OUTBOUND_DEV_LOOPBACK_ENABLED = "outbound.dev-loopback.enabled";
   public static final boolean OUTBOUND_DEV_LOOPBACK_ENABLED_DEFAULT = false;
+  public static final String OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256 = "outbound.dev-loopback.certificate.sha256";
 
   // Directory sender (since 0.2.0)
   public static final String DIRSENDER_ENABLED = "dirsender.enabled";

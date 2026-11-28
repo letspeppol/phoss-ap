@@ -21,7 +21,13 @@ import static com.helger.phoss.ap.core.startup.StartupCheckTestHelper.assertOneW
 import static com.helger.phoss.ap.core.startup.StartupCheckTestHelper.createConfig;
 import static com.helger.phoss.ap.core.startup.StartupCheckTestHelper.performCheck;
 
+import java.security.MessageDigest;
+import java.security.cert.X509Certificate;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Map;
 
 import org.jspecify.annotations.NonNull;
@@ -51,6 +57,88 @@ public final class StartupCheckPeppolAPCertificateTest
     final StartupCheckPeppolAPCertificate aCheck = _createCheckWithKeyStore ();
     assertErrors (aCheck, 1, performCheck (aCheck, Map.of (APConfigurationProperties.PEPPOL_STAGE, "test")));
     assertErrors (aCheck, 1, performCheck (aCheck, Map.of (APConfigurationProperties.PEPPOL_STAGE, "prod")));
+  }
+
+  @NonNull
+  private static Map <String, String> _createPinnedConfig (@NonNull final X509Certificate aCert) throws Exception
+  {
+    final String sPin = HexFormat.ofDelimiter (":")
+                                 .withUpperCase ()
+                                 .formatHex (MessageDigest.getInstance ("SHA-256").digest (aCert.getEncoded ()));
+    return new HashMap <> (Map.of (APConfigurationProperties.PEPPOL_STAGE,
+                                  "test",
+                                  APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_ENABLED,
+                                  "true",
+                                  APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256,
+                                  sPin,
+                                  APConfigurationProperties.PEPPOL_RECEIVER_CHECK_MODE,
+                                  "smp"));
+  }
+
+  @Test
+  public void testPinnedCertificateMatch () throws Exception
+  {
+    final AS4CryptoFactoryConfiguration aKeyStore = new AS4CryptoFactoryConfiguration (createConfig (StartupCheckAS4KeyStoreTest.createKeyStoreConfig ()));
+    final X509Certificate aCert = (X509Certificate) aKeyStore.getPrivateKeyEntry ().getCertificate ();
+    final OffsetDateTime aCertStart = aCert.getNotBefore ().toInstant ().atOffset (ZoneOffset.UTC);
+    final StartupCheckPeppolAPCertificate aCheck = new StartupCheckPeppolAPCertificate ( () -> aKeyStore,
+                                                                                      () -> aCertStart.plusSeconds (1));
+    final Map <String, String> aConfig = _createPinnedConfig (aCert);
+    assertErrors (aCheck, 0, performCheck (aCheck, aConfig));
+
+    // Compact, lowercase fingerprints are accepted as well
+    final String sPin = aConfig.get (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256);
+    aConfig.put (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256,
+                 sPin.replace (":", "").toLowerCase (Locale.ROOT));
+    assertErrors (aCheck, 0, performCheck (aCheck, aConfig));
+  }
+
+  @Test
+  public void testPinnedCertificateValidity () throws Exception
+  {
+    final AS4CryptoFactoryConfiguration aKeyStore = new AS4CryptoFactoryConfiguration (createConfig (StartupCheckAS4KeyStoreTest.createKeyStoreConfig ()));
+    final X509Certificate aCert = (X509Certificate) aKeyStore.getPrivateKeyEntry ().getCertificate ();
+    final Map <String, String> aConfig = _createPinnedConfig (aCert);
+    final StartupCheckPeppolAPCertificate aExpiredCheck = new StartupCheckPeppolAPCertificate ( () -> aKeyStore,
+                                                                                             () -> aCert.getNotAfter ().toInstant ().atOffset (ZoneOffset.UTC).plusSeconds (1));
+    assertErrors (aExpiredCheck, 1, performCheck (aExpiredCheck, aConfig));
+    final StartupCheckPeppolAPCertificate aNotYetValidCheck = new StartupCheckPeppolAPCertificate ( () -> aKeyStore,
+                                                                                                 () -> aCert.getNotBefore ().toInstant ().atOffset (ZoneOffset.UTC).minusSeconds (1));
+    assertErrors (aNotYetValidCheck, 1, performCheck (aNotYetValidCheck, aConfig));
+  }
+
+  @Test
+  public void testPinnedCertificateMismatchOrMalformed () throws Exception
+  {
+    final AS4CryptoFactoryConfiguration aKeyStore = new AS4CryptoFactoryConfiguration (createConfig (StartupCheckAS4KeyStoreTest.createKeyStoreConfig ()));
+    final X509Certificate aCert = (X509Certificate) aKeyStore.getPrivateKeyEntry ().getCertificate ();
+    final OffsetDateTime aCertStart = aCert.getNotBefore ().toInstant ().atOffset (ZoneOffset.UTC);
+    final StartupCheckPeppolAPCertificate aCheck = new StartupCheckPeppolAPCertificate ( () -> aKeyStore,
+                                                                                      () -> aCertStart.plusSeconds (1));
+    final Map <String, String> aConfig = _createPinnedConfig (aCert);
+    aConfig.put (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256, "00".repeat (32));
+    assertErrors (aCheck, 1, performCheck (aCheck, aConfig));
+    aConfig.put (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_CERTIFICATE_SHA256, "invalid");
+    assertErrors (aCheck, 1, performCheck (aCheck, aConfig));
+  }
+
+  @Test
+  public void testPinnedCertificateRequiresTestLoopbackAndSMP () throws Exception
+  {
+    final AS4CryptoFactoryConfiguration aKeyStore = new AS4CryptoFactoryConfiguration (createConfig (StartupCheckAS4KeyStoreTest.createKeyStoreConfig ()));
+    final X509Certificate aCert = (X509Certificate) aKeyStore.getPrivateKeyEntry ().getCertificate ();
+    final OffsetDateTime aCertStart = aCert.getNotBefore ().toInstant ().atOffset (ZoneOffset.UTC);
+    final StartupCheckPeppolAPCertificate aCheck = new StartupCheckPeppolAPCertificate ( () -> aKeyStore,
+                                                                                      () -> aCertStart.plusSeconds (1));
+    final Map <String, String> aConfig = _createPinnedConfig (aCert);
+    aConfig.put (APConfigurationProperties.PEPPOL_STAGE, "prod");
+    assertErrors (aCheck, 1, performCheck (aCheck, aConfig));
+    aConfig.put (APConfigurationProperties.PEPPOL_STAGE, "test");
+    aConfig.put (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_ENABLED, "false");
+    assertErrors (aCheck, 1, performCheck (aCheck, aConfig));
+    aConfig.put (APConfigurationProperties.OUTBOUND_DEV_LOOPBACK_ENABLED, "true");
+    aConfig.put (APConfigurationProperties.PEPPOL_RECEIVER_CHECK_MODE, "none");
+    assertErrors (aCheck, 1, performCheck (aCheck, aConfig));
   }
 
   @Test
