@@ -19,6 +19,7 @@ It is a Spring Boot application that handles all the relevant Peppol specificati
 
 Features include:
 * Inbound document reception with configurable forwarding (HTTP, S3, SFTP) and opt-in [native REST pull delivery](docs/native-rest-pull.md)
+* Optional [receiver registration API](docs/receiver-registration.md) for a Peppol-mode phoss-smp
 * Outbound document sending with automatic SMP lookup and SBDH creation
 * Retry with exponential backoff and circuit breaker for both sending and forwarding
 * Optional document validation via external [verification service](https://github.com/phax/phorm)

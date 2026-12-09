@@ -41,6 +41,8 @@ public final class APConfigurationProperties
   public static final boolean PEPPOL_RECEIVING_ENABLED_DEFAULT = true;
   public static final String PEPPOL_SMP_URL = "peppol.smp.url";
   public static final String PEPPOL_RECEIVER_CHECK_MODE = "peppol.receiver-check.mode";
+  public static final String PEPPOL_RECEIVER_REGISTRATION_SMP_TOKEN_FILE = "peppol.receiver-registration.smp-token-file";
+  public static final String PEPPOL_RECEIVER_REGISTRATION_TECHNICAL_CONTACT_URL = "peppol.receiver-registration.technical-contact-url";
   public static final String PEPPOL_DNS_SERVERS = "peppol.dns.servers";
   public static final String PEPPOL_IDENTIFIER_MODE = "peppol.identifier.mode";
   // Certificate revocation (since 0.9.0)
